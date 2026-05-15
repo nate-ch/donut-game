@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Donut Maker</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #08050a; font-family: system-ui, sans-serif;
+  }
+  canvas { display: block; touch-action: none; cursor: none; }
+  #hud {
+    position: fixed; top: 16px; left: 16px;
+    color: #ecd4a8; font-size: 13px; line-height: 1.5;
+    pointer-events: none; text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+    letter-spacing: 0.02em;
+  }
+  #hud .key { opacity: 0.55; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  hold + drag to squeeze dough &mdash; drag in a circle to make a doughnut<br>
+  <span class="key">[r] reset &middot; [z] undo last</span>
+</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const off    = document.createElement('canvas');
+const octx   = off.getContext('2d');
+
+function resize() {
+  canvas.width = off.width  = window.innerWidth;
+  canvas.height = off.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// =============================================================================
+//   2.5D world (cabinet oblique projection)
+//   X horizontal · Y up (height above table) · Z depth
+//   screen_x = X,  screen_y = ground - Y*Y_SCALE - Z*Z_SCALE
+// =============================================================================
+const Y_SCALE       = 0.85;
+const Z_SCALE       = 0.62;
+const TABLE_X_PAD   = 60;
+const TABLE_Z_MIN   = 0;
+const TABLE_Z_MAX   = 360;
+const NOZZLE_HEIGHT = 110;
+
+function groundBase() { return canvas.height - 70; }
+function projY(y, z)  { return groundBase() - y * Y_SCALE - z * Z_SCALE; }
+
+// ---- Dough appearance ----
+const ROPE_W         = 30;
+const ROPE_HEIGHT    = 16;
+const COL_SHADOW     = 'rgba(0,0,0,0.55)';
+const COL_BODY_DARK  = '#b8814c';
+const COL_BODY       = '#e9c089';
+const COL_BODY_LIGHT = '#f6dcae';
+const COL_SHEEN      = 'rgba(255,248,224,0.55)';
+
+// ---- State ----
+const strokes = [];
+let activeStroke = null;
+const flow = [];                 // live falling-dough particles
+const mouse = { x: 0, y: 0, down: false, over: false };
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function mouseToTable(sx, sy) {
+  const z = clamp((groundBase() - sy) / Z_SCALE, TABLE_Z_MIN, TABLE_Z_MAX);
+  const x = clamp(sx, TABLE_X_PAD, canvas.width - TABLE_X_PAD);
+  return { x, z };
+}
+
+function extendStroke() {
+  if (!activeStroke) return;
+  const p = mouseToTable(mouse.x, mouse.y);
+  if (activeStroke.length === 0) { activeStroke.push(p); return; }
+  const last = activeStroke[activeStroke.length - 1];
+  const dx = p.x - last.x, dz = p.z - last.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 1.5) return;
+  const STEP = 3;
+  const n = Math.max(1, Math.ceil(dist / STEP));
+  for (let i = 1; i <= n; i++) {
+    const t = i / n;
+    activeStroke.push({ x: last.x + dx * t, z: last.z + dz * t });
+  }
+}
+
+// ---- Input ----
+canvas.addEventListener('pointerenter', () => { mouse.over = true; });
+canvas.addEventListener('pointerleave', () => { mouse.over = false; });
+canvas.addEventListener('pointerdown', e => {
+  mouse.down = true;
+  mouse.x = e.clientX; mouse.y = e.clientY; mouse.over = true;
+  activeStroke = [];
+  strokes.push(activeStroke);
+  extendStroke();
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  mouse.x = e.clientX; mouse.y = e.clientY;
+  if (mouse.down) extendStroke();
+});
+canvas.addEventListener('pointerup',     () => { mouse.down = false; activeStroke = null; });
+canvas.addEventListener('pointercancel', () => { mouse.down = false; activeStroke = null; });
+window.addEventListener('keydown', e => {
+  if (e.key === 'r' || e.key === 'R') { strokes.length = 0; flow.length = 0; }
+  if ((e.key === 'z' || e.key === 'Z') && !mouse.down) strokes.pop();
+});
+
+// =============================================================================
+//   Flowing dough — actual particles that emerge from the nozzle and fall.
+//   They spawn with near-zero velocity, so gravity slowly accelerates them.
+//   That density gradient (thick at the top where they bunch up, thinning
+//   as they accelerate down) IS the look of real liquid extruding out.
+// =============================================================================
+const FLOW_GRAVITY      = 0.34;
+const FLOW_PARTICLE_R   = 13;
+const SPAWN_PER_FRAME   = 3;
+const FLOW_KILL_Y       = 8;     // remove particles once they reach the rope
+
+function spawnFlow() {
+  if (!mouse.down || !mouse.over) return;
+  const t = mouseToTable(mouse.x, mouse.y);
+  for (let i = 0; i < SPAWN_PER_FRAME; i++) {
+    flow.push({
+      x: t.x + (Math.random() - 0.5) * 2.0,
+      y: NOZZLE_HEIGHT - 4 - Math.random() * 4,
+      z: t.z + (Math.random() - 0.5) * 1.5,
+      vy: -0.10 - Math.random() * 0.20,
+    });
+  }
+}
+
+function updateFlow() {
+  for (let i = flow.length - 1; i >= 0; i--) {
+    const f = flow[i];
+    f.vy -= FLOW_GRAVITY;
+    f.y  += f.vy;
+    if (f.y < FLOW_KILL_Y) flow.splice(i, 1);
+  }
+}
+
+function drawFlow() {
+  if (flow.length === 0) return;
+
+  // back-to-front so depth ordering looks right when multiple Z values overlap
+  const sorted = flow.slice().sort((a, b) => b.z - a.z);
+
+  octx.clearRect(0, 0, off.width, off.height);
+  for (const f of sorted) {
+    const sx = f.x;
+    const sy = projY(f.y, f.z);
+    const r  = FLOW_PARTICLE_R;
+    // radial gradient with 3D lighting baked in: brightest at upper-left,
+    // body in the middle, dark edge, fading to transparent at the rim.
+    // Neighboring particles' transparent rims blend together → continuous flow.
+    const grad = octx.createRadialGradient(
+      sx - r * 0.30, sy - r * 0.36, r * 0.05,
+      sx,            sy,            r
+    );
+    grad.addColorStop(0,    '#f6dcae');
+    grad.addColorStop(0.30, '#e9c089');
+    grad.addColorStop(0.75, '#b8814c');
+    grad.addColorStop(1,    'rgba(184, 129, 76, 0)');
+    octx.fillStyle = grad;
+    octx.beginPath();
+    octx.arc(sx, sy, r, 0, Math.PI * 2);
+    octx.fill();
+  }
+
+  // light blur smooths the particle boundaries into one viscous stream
+  ctx.save();
+  ctx.filter = 'blur(2.5px)';
+  ctx.drawImage(off, 0, 0);
+  ctx.restore();
+}
+
+// =============================================================================
+//   Table
+// =============================================================================
+function drawTable() {
+  const xL = TABLE_X_PAD;
+  const xR = canvas.width - TABLE_X_PAD;
+  const backY  = projY(0, TABLE_Z_MAX);
+  const frontY = projY(0, TABLE_Z_MIN);
+
+  const wallGrad = ctx.createLinearGradient(0, 0, 0, backY);
+  wallGrad.addColorStop(0, '#0a0510');
+  wallGrad.addColorStop(1, '#1b1219');
+  ctx.fillStyle = wallGrad;
+  ctx.fillRect(0, 0, canvas.width, backY);
+
+  const surfGrad = ctx.createLinearGradient(0, backY, 0, frontY);
+  surfGrad.addColorStop(0, '#241510');
+  surfGrad.addColorStop(1, '#5e3a26');
+  ctx.fillStyle = surfGrad;
+  ctx.fillRect(xL, backY, xR - xL, frontY - backY);
+
+  ctx.save();
+  ctx.globalAlpha = 0.07;
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 1;
+  for (let z = 36; z < TABLE_Z_MAX; z += 36) {
+    const sy = projY(0, z);
+    ctx.beginPath(); ctx.moveTo(xL, sy); ctx.lineTo(xR, sy); ctx.stroke();
+  }
+  ctx.restore();
+
+  const backShade = ctx.createLinearGradient(0, backY, 0, backY + 36);
+  backShade.addColorStop(0, 'rgba(0,0,0,0.55)');
+  backShade.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = backShade;
+  ctx.fillRect(xL, backY, xR - xL, 36);
+
+  ctx.strokeStyle = 'rgba(255,200,150,0.30)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(xL, frontY + 0.5); ctx.lineTo(xR, frontY + 0.5);
+  ctx.stroke();
+
+  ctx.fillStyle = '#050203';
+  ctx.fillRect(0, frontY, canvas.width, canvas.height - frontY);
+}
+
+// =============================================================================
+//   Dough rope on the table (accumulated cursor path)
+// =============================================================================
+function tracePath(stroke, worldY, lineWidth, color, blur = 0, dy = 0) {
+  if (stroke.length === 0) return;
+  ctx.save();
+  if (blur) ctx.filter = `blur(${blur}px)`;
+  if (stroke.length === 1) {
+    const p = stroke[0];
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(p.x, projY(worldY, p.z) + dy, lineWidth * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (let i = 0; i < stroke.length; i++) {
+      const p = stroke[i];
+      const sy = projY(worldY, p.z) + dy;
+      if (i === 0) ctx.moveTo(p.x, sy);
+      else ctx.lineTo(p.x, sy);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawDoughShadows() {
+  for (const s of strokes) tracePath(s, 0, ROPE_W, COL_SHADOW, 10, 6);
+}
+
+function drawDoughBody() {
+  for (const s of strokes) {
+    tracePath(s, ROPE_HEIGHT * 0.15, ROPE_W * 1.00, COL_BODY_DARK);
+    tracePath(s, ROPE_HEIGHT * 0.45, ROPE_W * 0.95, COL_BODY);
+    tracePath(s, ROPE_HEIGHT * 0.75, ROPE_W * 0.65, COL_BODY_LIGHT);
+    tracePath(s, ROPE_HEIGHT * 1.05, ROPE_W * 0.22, COL_SHEEN);
+  }
+}
+
+// =============================================================================
+//   Piping bag — drawn at the cursor in 2.5D space
+// =============================================================================
+function drawPipingBag(tipX, tipY, squeezing) {
+  const bagH    = 84;
+  const bagTopW = 42;
+  const bagBotW = 14;
+  const nozH    = 9;
+
+  const t = performance.now() * 0.012;
+  const shakeX = squeezing ? Math.sin(t) * 0.8 : 0;
+  const shakeY = squeezing ? Math.cos(t * 1.3) * 0.5 : 0;
+
+  ctx.save();
+  ctx.translate(tipX + shakeX, tipY + shakeY);
+
+  // metal nozzle
+  ctx.fillStyle = '#9c9ca8';
+  ctx.beginPath();
+  ctx.moveTo(-bagBotW * 0.25, 0);
+  ctx.lineTo( bagBotW * 0.25, 0);
+  ctx.lineTo( bagBotW * 0.5, -nozH);
+  ctx.lineTo(-bagBotW * 0.5, -nozH);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.fillRect(-bagBotW * 0.18, -nozH + 1, bagBotW * 0.10, nozH - 2);
+  ctx.strokeStyle = '#5a5a64';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-bagBotW * 0.25, 0);
+  ctx.lineTo( bagBotW * 0.25, 0);
+  ctx.lineTo( bagBotW * 0.5, -nozH);
+  ctx.lineTo(-bagBotW * 0.5, -nozH);
+  ctx.closePath();
+  ctx.stroke();
+
+  // bag body
+  const bagGrad = ctx.createLinearGradient(-bagTopW * 0.5, 0, bagTopW * 0.5, 0);
+  bagGrad.addColorStop(0,   '#c4c4d0');
+  bagGrad.addColorStop(0.45,'#f8f8fc');
+  bagGrad.addColorStop(0.7, '#f0f0f4');
+  bagGrad.addColorStop(1,   '#b0b0bc');
+  ctx.fillStyle = bagGrad;
+  ctx.beginPath();
+  ctx.moveTo(-bagBotW * 0.5, -nozH);
+  ctx.lineTo( bagBotW * 0.5, -nozH);
+  ctx.lineTo( bagTopW * 0.5, -nozH - bagH);
+  ctx.lineTo(-bagTopW * 0.5, -nozH - bagH);
+  ctx.closePath();
+  ctx.fill();
+
+  // dough visible inside the bag
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(-bagBotW * 0.5 + 2, -nozH);
+  ctx.lineTo( bagBotW * 0.5 - 2, -nozH);
+  ctx.lineTo( bagTopW * 0.45,    -nozH - bagH * 0.85);
+  ctx.lineTo(-bagTopW * 0.45,    -nozH - bagH * 0.85);
+  ctx.closePath();
+  ctx.clip();
+  ctx.fillStyle = 'rgba(233, 192, 137, 0.55)';
+  ctx.fillRect(-bagTopW, -nozH - bagH, bagTopW * 2, bagH);
+  ctx.fillStyle = 'rgba(184, 129, 76, 0.18)';
+  ctx.fillRect(-bagTopW * 0.10, -nozH - bagH, bagTopW * 0.20, bagH);
+  ctx.restore();
+
+  // bag outline
+  ctx.strokeStyle = 'rgba(0,0,0,0.28)';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(-bagBotW * 0.5, -nozH);
+  ctx.lineTo( bagBotW * 0.5, -nozH);
+  ctx.lineTo( bagTopW * 0.5, -nozH - bagH);
+  ctx.lineTo(-bagTopW * 0.5, -nozH - bagH);
+  ctx.closePath();
+  ctx.stroke();
+
+  // twisted top
+  ctx.fillStyle = '#7a7a82';
+  ctx.beginPath();
+  ctx.moveTo(-bagTopW * 0.5, -nozH - bagH);
+  ctx.lineTo( bagTopW * 0.5, -nozH - bagH);
+  ctx.lineTo( bagTopW * 0.16, -nozH - bagH - 16);
+  ctx.lineTo(-bagTopW * 0.16, -nozH - bagH - 16);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(-bagTopW * 0.34, -nozH - bagH - 4);
+  ctx.lineTo( bagTopW * 0.34, -nozH - bagH - 4);
+  ctx.moveTo(-bagTopW * 0.28, -nozH - bagH - 9);
+  ctx.lineTo( bagTopW * 0.28, -nozH - bagH - 9);
+  ctx.stroke();
+
+  if (squeezing) {
+    ctx.fillStyle = 'rgba(0,0,0,0.08)';
+    ctx.beginPath();
+    ctx.ellipse(0, -nozH - bagH * 0.45, bagTopW * 0.36, bagH * 0.18, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+// =============================================================================
+//   Main loop
+//   Order: table → rope shadows → flowing dough → rope body → bag
+//   The rope body covers the bottom of the flowing stream, so the falling
+//   dough visually merges into the accumulating pile.
+// =============================================================================
+function loop() {
+  spawnFlow();
+  updateFlow();
+
+  drawTable();
+  drawDoughShadows();
+  drawFlow();
+  drawDoughBody();
+
+  if (mouse.over) {
+    const t    = mouseToTable(mouse.x, mouse.y);
+    const tipX = t.x;
+    const tipY = projY(NOZZLE_HEIGHT, t.z);
+    drawPipingBag(tipX, tipY, mouse.down);
+  }
+
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
